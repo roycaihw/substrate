@@ -252,6 +252,83 @@ POD_PSI_SELECTOR = (
     'id=~".*[/-]pod[^/]+(\\\\.slice)?"'
 )
 
+# Delegated worker container scope (systemd or cgroupfs). Child leaves created
+# inside the container's cgroup namespace report empty pod and container labels.
+_WORKER_CONTAINER_SCOPE = r".*/(cri-containerd-[^/]+\\.scope|pod[^/]+/[^/]+)"
+_ACTOR_UID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+# (selector, sum-by labels) for Substrate node system components.
+# objectstore_plugin filters pod=~"atelet-.*" to exclude ate-api-server's sidecar.
+# worker matches the delegated /worker leaf to separate control-plane work from actors.
+# internal/ateworker/cgroup does not write cpu.max on /worker (Kubernetes sets any
+# WorkerPool CPU limit on the parent container cgroup), so worker throttled_* fields
+# remain None unless /worker is capped; parent-limit throttling still appears in PSI.
+SYSTEM_CPU_PSI_SELECTORS: dict[str, tuple[str, str]] = {
+    "atelet": (
+        'namespace="ate-system", container="atelet"',
+        "pod, instance",
+    ),
+    "objectstore_plugin": (
+        'namespace="ate-system", pod=~"atelet-.*", '
+        'container="objectstore-plugin"',
+        "pod, instance",
+    ),
+    "worker": (
+        f'pod="", container="", id=~"{_WORKER_CONTAINER_SCOPE}/worker"',
+        "instance, id",
+    ),
+}
+SYSTEM_CPU_PSI_KEYS = tuple(SYSTEM_CPU_PSI_SELECTORS)
+
+# Actor sandbox leaves: gVisor (<uuid>-_sandbox) and microVM (<uuid>).
+# Excludes /worker, empty gVisor subcontainer markers, and -_ckpt leaves.
+ACTOR_CPU_PSI_SELECTOR = (
+    f'pod="", container="", '
+    f'id=~"{_WORKER_CONTAINER_SCOPE}/{_ACTOR_UID_RE}(-_sandbox)?"'
+)
+
+_CPU_PSI_FLAT_FIELDS = (
+    ("some_stall_pct", "some_stall"),
+    ("full_stall_pct", "full_stall"),
+    ("throttled_periods_per_s", "throttled_periods_per_s"),
+    ("throttled_pct", "throttled_pct"),
+)
+
+
+def _worker_node_filter() -> str:
+    """Keeps series on nodes currently hosting a live worker pod."""
+    return f"and on (instance) count by (instance) ({WORKER_PODS})"
+
+
+def _cpu_psi_query(selector: str, by: str, mode: str) -> str:
+    """CPU PSI stall percentage (`some` or `full`) scoped to worker nodes."""
+    metric = {
+        "some": "container_pressure_cpu_waiting_seconds_total",
+        "full": "container_pressure_cpu_stalled_seconds_total",
+    }[mode]
+    return (
+        f"sum by ({by}) (rate({metric}{{{selector}}}[1m])) * 100 "
+        f"{_worker_node_filter()}"
+    )
+
+
+def _cpu_throttled_rate_query(selector: str, by: str) -> str:
+    """CFS throttled periods per second (`nr_throttled`) scoped to worker nodes."""
+    return (
+        f"sum by ({by}) (rate(container_cpu_cfs_throttled_periods_total"
+        f"{{{selector}}}[1m])) {_worker_node_filter()}"
+    )
+
+
+def _cpu_throttled_pct_query(selector: str, by: str) -> str:
+    """Percentage of active CFS periods throttled, scoped to worker nodes."""
+    return (
+        f"(sum by ({by}) (rate(container_cpu_cfs_throttled_periods_total"
+        f"{{{selector}}}[1m])) / "
+        f"(sum by ({by}) (rate(container_cpu_cfs_periods_total"
+        f"{{{selector}}}[1m])) > 0)) * 100 {_worker_node_filter()}"
+    )
+
 
 def _psi_query(
     resource: str, selector: str = 'container="node"', by: str = "instance"
@@ -439,6 +516,70 @@ def _harvest_pod_psi(
         )
     out["pods"] = len(pods - {""})
     return out
+
+
+def _harvest_cpu_psi_group(
+    prom_url: str,
+    selector: str,
+    by: str,
+    start_ts: int,
+    end_ts: int,
+    steady_start_ts: int,
+    steady_end_ts: int,
+) -> dict[str, Any]:
+    """Steady-state CPU PSI (`some`/`full`) and CFS throttling for one selector."""
+    queries = (
+        ("some_stall_pct", _cpu_psi_query(selector, by, "some")),
+        ("full_stall_pct", _cpu_psi_query(selector, by, "full")),
+        ("throttled_periods_per_s", _cpu_throttled_rate_query(selector, by)),
+        ("throttled_pct", _cpu_throttled_pct_query(selector, by)),
+    )
+    out: dict[str, Any] = {}
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for field, query in queries:
+        res = query_prometheus_range(
+            prom_url, query, start_ts, end_ts, step="10s"
+        )
+        for s in res:
+            key = _label_key(s.get("metric", {}))
+            if any(v for _, v in key):
+                seen.add(key)
+        out[field] = compute_percentiles(
+            _steady_values(res, steady_start_ts, steady_end_ts)
+        )
+    out["series"] = len(seen)
+    return out
+
+
+def _harvest_system_cpu_psi(
+    prom_url: str,
+    start_ts: int,
+    end_ts: int,
+    steady_start_ts: int,
+    steady_end_ts: int,
+) -> dict[str, Any]:
+    """CPU PSI and CFS throttling per worker-node system component."""
+    return {
+        comp: _harvest_cpu_psi_group(
+            prom_url, selector, by, start_ts, end_ts,
+            steady_start_ts, steady_end_ts,
+        )
+        for comp, (selector, by) in SYSTEM_CPU_PSI_SELECTORS.items()
+    }
+
+
+def _harvest_actor_cpu_psi(
+    prom_url: str,
+    start_ts: int,
+    end_ts: int,
+    steady_start_ts: int,
+    steady_end_ts: int,
+) -> dict[str, Any]:
+    """CPU PSI and CFS throttling across gVisor and microVM actor sandbox leaves."""
+    return _harvest_cpu_psi_group(
+        prom_url, ACTOR_CPU_PSI_SELECTOR, "instance, id",
+        start_ts, end_ts, steady_start_ts, steady_end_ts,
+    )
 
 
 def _harvest_node_disk(
@@ -898,6 +1039,12 @@ def harvest_server_telemetry(
         "pod_psi": _harvest_pod_psi(
             prom_url, start_ts, end_ts, steady_start_ts, steady_end
         ),
+        "system_cpu_psi": _harvest_system_cpu_psi(
+            prom_url, start_ts, end_ts, steady_start_ts, steady_end
+        ),
+        "actor_cpu_psi": _harvest_actor_cpu_psi(
+            prom_url, start_ts, end_ts, steady_start_ts, steady_end
+        ),
         "node_disk": _harvest_node_disk(
             prom_url, start_ts, end_ts, steady_start_ts, steady_end
         ),
@@ -1008,6 +1155,18 @@ def extract_and_record_server_telemetry(
             measurements[f"pod_psi_{res}_stall_{p}"] = (
                 pod_psi.get(f"{res}_stall_pct", {}).get(p)
             )
+    sys_cpu_psi = telemetry.get("system_cpu_psi", {})
+    for comp in SYSTEM_CPU_PSI_KEYS:
+        block = sys_cpu_psi.get(comp, {})
+        for field, flat in _CPU_PSI_FLAT_FIELDS:
+            stats = block.get(field, {})
+            for p in ps:
+                measurements[f"system_cpu_psi_{comp}_{flat}_{p}"] = stats.get(p)
+    actor_cpu_psi = telemetry.get("actor_cpu_psi", {})
+    for field, flat in _CPU_PSI_FLAT_FIELDS:
+        stats = actor_cpu_psi.get(field, {})
+        for p in ps:
+            measurements[f"actor_cpu_psi_{flat}_{p}"] = stats.get(p)
     # Keyed by device name, so /dev/nvme0n1 gives node_disk_nvme0n1_*.
     for key in ("read", "write"):
         for device, mb_s in disk.get(f"{key}_mb_s", {}).items():
