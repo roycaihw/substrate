@@ -1014,6 +1014,47 @@ actually did, independent of what the load generator reported.
 * `pod_psi.cpu_stall_pct`, `mem_stall_pct`, `io_stall_pct`: the same for each
   worker pod's cgroup slice, which also holds its gVisor sandbox, with every
   pod's samples pooled. `pod_psi.pods` is how many pods were seen.
+* `system_cpu_psi.atelet`, `objectstore_plugin`, `worker`: steady-state CPU PSI
+  and CFS throttling for node system components on nodes hosting a live worker
+  pod. `objectstore_plugin` filters `pod=~"atelet-.*"` to exclude the
+  control-plane `ate-api-server` sidecar. `worker` selects the worker process's
+  delegated `/worker` cgroup leaf (`<worker_scope>/worker`, systemd
+  `cri-containerd-<cid>.scope` or cgroupfs `pod<uid>/<cid>`) so actor sandboxes
+  are excluded. Each component reports `some_stall_pct`
+  (`container_pressure_cpu_waiting_seconds_total`, at least one task stalled),
+  `full_stall_pct` (`container_pressure_cpu_stalled_seconds_total`, all tasks
+  stalled), `throttled_periods_per_s`
+  (`container_cpu_cfs_throttled_periods_total` `nr_throttled` rate),
+  `throttled_pct` (throttled share of active `container_cpu_cfs_periods_total`),
+  and `series` seen. Unconfigured CFS quotas return `null` percentiles.
+  `internal/ateworker/cgroup` moves worker processes into `/worker` without
+  writing `cpu.max` on `/worker` (Kubernetes places any `WorkerPool`
+  `resources.limits.cpu` on the parent worker container cgroup). Because Linux
+  cgroup v2 `cpu.stat` (`nr_throttled`) and cAdvisor `container_cpu_cfs_*`
+  report throttling only for a cgroup with its own `cpu.max`,
+  `system_cpu_psi.worker.throttled_periods_per_s` and `throttled_pct` remain
+  `null` unless `/worker` is explicitly capped; throttling from a parent pod
+  CPU limit still appears in `system_cpu_psi.worker.some_stall_pct` and
+  `full_stall_pct`. In `stats.jsonl`, steady-state `p50` through `p99` flatten
+  to `system_cpu_psi_<component>_some_stall_<p>`,
+  `system_cpu_psi_<component>_full_stall_<p>`,
+  `system_cpu_psi_<component>_throttled_periods_per_s_<p>`, and
+  `system_cpu_psi_<component>_throttled_pct_<p>`.
+* `actor_cpu_psi`: the same CPU PSI (`some_stall_pct`, `full_stall_pct`), CFS
+  throttling (`throttled_periods_per_s`, `throttled_pct`), and `series` count
+  pooled across actor sandbox cgroup leaves under the delegated worker
+  container scope on nodes hosting a live worker pod. Matches gVisor
+  (`<uuid>-_sandbox`) and microVM (`<uuid>`) leaves across systemd and cgroupfs
+  paths while excluding `/worker`, empty gVisor subcontainer markers
+  (`<uuid>-<container>`), and checkpoint leaves (`<uuid>-_ckpt`). Because
+  cAdvisor leaves `pod` and `container` empty on delegated child cgroups,
+  `system_cpu_psi.worker` and `actor_cpu_psi` filter to worker-hosting nodes
+  via `WORKER_PODS`; if a node hosts another `WorkerPool` alongside
+  `benchmark-worker`, its `/worker` and actor leaves are pooled in too. In
+  `stats.jsonl`, steady-state `p50` through `p99` flatten to
+  `actor_cpu_psi_some_stall_<p>`, `actor_cpu_psi_full_stall_<p>`,
+  `actor_cpu_psi_throttled_periods_per_s_<p>`, and
+  `actor_cpu_psi_throttled_pct_<p>`.
 * `node_disk.read_mb_s`, `write_mb_s`: disk throughput in MiB/s per device
   (such as `/dev/nvme0n1`) on the nodes hosting a worker pod, from cAdvisor's
   `container_fs_{reads,writes}_bytes_total` on the root cgroup, with every

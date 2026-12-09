@@ -41,7 +41,7 @@ WINDOW = {"prom_url": "http://localhost:9090", "start_ts": 100,
 
 
 def ranges(packing, node=(), pod=(), active=(), ws=(), actor_ws=(), disk=((), ()),
-           cpu=(), actor_cpu=()):
+           cpu=(), actor_cpu=(), system_cpu_psi=None, actor_cpu_psi=None):
     """A query_prometheus_range fake: packing, PSI, active actors, working set, disk, CPU.
 
     Pod PSI only answers the pod-slice selector, so a query that loses the id
@@ -53,6 +53,22 @@ def ranges(packing, node=(), pod=(), active=(), ws=(), actor_ws=(), disk=((), ()
                  'id=~".*[/-]pod[^/]+(\\\\.slice)?"}')
     worker_nodes = "and on (instance) sum by (instance) (rate("
     live_workers = "and on (instance) count by (instance) (rate("
+
+    def _cpu_psi_field(query):
+        if "container_pressure_cpu_waiting_seconds_total" in query:
+            return "some_stall_pct"
+        if "container_pressure_cpu_stalled_seconds_total" in query:
+            return "full_stall_pct"
+        if "container_cpu_cfs_periods_total" in query:
+            return "throttled_pct"
+        if "container_cpu_cfs_throttled_periods_total" in query:
+            return "throttled_periods_per_s"
+        return None
+
+    def _pick(entry, field):
+        if isinstance(entry, dict):
+            return list(entry.get(field, ()))
+        return list(entry)
 
     def fake(_url, query, *_args, **_kwargs):
         if "ate_workerpool_workers" in query:
@@ -74,7 +90,17 @@ def ranges(packing, node=(), pod=(), active=(), ws=(), actor_ws=(), disk=((), ()
             return list(series) if live_workers in query else []
         if 'container="node"' in query:
             return list(node) if worker_nodes in query and pod_slice in query else []
-        return list(pod) if pod_slice in query else []
+        if pod_slice in query:
+            return list(pod)
+        field = _cpu_psi_field(query)
+        if field is not None and live_workers in query:
+            if system_cpu_psi:
+                for comp, (sel, _by) in server_telemetry.SYSTEM_CPU_PSI_SELECTORS.items():
+                    if sel in query and comp in system_cpu_psi:
+                        return _pick(system_cpu_psi[comp], field)
+            if actor_cpu_psi and server_telemetry.ACTOR_CPU_PSI_SELECTOR in query:
+                return _pick(actor_cpu_psi, field)
+        return []
     return fake
 
 ARGV = ["runner.py", "-f", "tests/glutton.py", "-t", "1m", "-u", "10",
@@ -264,6 +290,56 @@ class ServerTelemetryTest(unittest.TestCase):
                  "values": [[100, "0.5"], [105, "0.5"]]} for p in "ab"]
         boot = [{"metric": {"instance": "node-a", "device": "/dev/nvme0n1"},
                  "values": [[100, "300.0"], [105, "300.0"]]}]
+        sys_cpu_psi = {
+            "atelet": {
+                "some_stall_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                    "values": [[100, "1.5"], [105, "1.5"]]}],
+                "full_stall_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                    "values": [[100, "0.2"], [105, "0.2"]]}],
+                "throttled_periods_per_s": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                             "values": [[100, "0.0"], [105, "0.0"]]}],
+                "throttled_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                   "values": [[100, "0.0"], [105, "0.0"]]}],
+            },
+            "objectstore_plugin": {
+                "some_stall_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                    "values": [[100, "0.8"], [105, "0.8"]]}],
+                "full_stall_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                    "values": [[100, "0.1"], [105, "0.1"]]}],
+                "throttled_periods_per_s": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                             "values": [[100, "0.0"], [105, "0.0"]]}],
+                "throttled_pct": [{"metric": {"pod": "atelet-a", "instance": "node-a"},
+                                   "values": [[100, "0.0"], [105, "0.0"]]}],
+            },
+            "worker": {
+                "some_stall_pct": [{"metric": {"instance": "node-a",
+                                               "id": "/kubepods.slice/cri-containerd-c1.scope/worker"},
+                                    "values": [[100, "2.5"], [105, "2.5"]]}],
+                "full_stall_pct": [{"metric": {"instance": "node-a",
+                                               "id": "/kubepods.slice/cri-containerd-c1.scope/worker"},
+                                    "values": [[100, "0.4"], [105, "0.4"]]}],
+                "throttled_periods_per_s": [{"metric": {"instance": "node-a",
+                                                        "id": "/kubepods.slice/cri-containerd-c1.scope/worker"},
+                                             "values": [[100, "0.5"], [105, "0.5"]]}],
+                "throttled_pct": [{"metric": {"instance": "node-a",
+                                              "id": "/kubepods.slice/cri-containerd-c1.scope/worker"},
+                                   "values": [[100, "5.0"], [105, "5.0"]]}],
+            },
+        }
+        actor_leaf = (
+            "/kubepods.slice/cri-containerd-c1.scope/"
+            "550e8400-e29b-41d4-a716-446655440000-_sandbox"
+        )
+        actor_psi = {
+            "some_stall_pct": [{"metric": {"instance": "node-a", "id": actor_leaf},
+                                "values": [[100, "6.0"], [105, "6.0"]]}],
+            "full_stall_pct": [{"metric": {"instance": "node-a", "id": actor_leaf},
+                                "values": [[100, "1.2"], [105, "1.2"]]}],
+            "throttled_periods_per_s": [{"metric": {"instance": "node-a", "id": actor_leaf},
+                                         "values": [[100, "3.0"], [105, "3.0"]]}],
+            "throttled_pct": [{"metric": {"instance": "node-a", "id": actor_leaf},
+                               "values": [[100, "30.0"], [105, "30.0"]]}],
+        }
         mock_range.side_effect = ranges(
             [partial, full, idle], node=quiet, pod=pods,
             active=[{"metric": {"instance": "atelet-a"}, "values": [[135, "3"]]}],
@@ -275,7 +351,9 @@ class ServerTelemetryTest(unittest.TestCase):
             cpu=[{"metric": {"pod": "benchmark-worker-a"},
                   "values": [[100, "7.5"], [105, "7.5"]]}],
             actor_cpu=[{"metric": {"instance": "atelet-a"},
-                        "values": [[135, "4.5"]]}])
+                        "values": [[135, "4.5"]]}],
+            system_cpu_psi=sys_cpu_psi,
+            actor_cpu_psi=actor_psi)
         # The default 70s lag reads the snapshot window at 135 and 140.
         mock_instant.side_effect = snapshot_prom(
             "11.5",
@@ -317,7 +395,8 @@ class ServerTelemetryTest(unittest.TestCase):
         self.assertEqual(windows, {(False, (100, 105)), (True, (135, 140))})
         self.assertEqual(
             set(summary),
-            {"metadata", "cluster_packing", "node_psi", "pod_psi", "node_disk",
+            {"metadata", "cluster_packing", "node_psi", "pod_psi",
+             "system_cpu_psi", "actor_cpu_psi", "node_disk",
              "snapshots", "active_actors", "working_set", "cpu", "oom_events"},
         )
         packing = summary["cluster_packing"]
@@ -330,6 +409,15 @@ class ServerTelemetryTest(unittest.TestCase):
         self.assertEqual(summary["pod_psi"]["cpu_stall_pct"]["p99"], 0.5)
         self.assertEqual(summary["node_psi"]["nodes"], 2)
         self.assertEqual(summary["node_psi"]["cpu_stall_pct"]["p99"], 0.0)
+        self.assertEqual(summary["system_cpu_psi"]["atelet"]["series"], 1)
+        self.assertEqual(summary["system_cpu_psi"]["atelet"]["some_stall_pct"]["p50"], 1.5)
+        self.assertEqual(summary["system_cpu_psi"]["objectstore_plugin"]["full_stall_pct"]["p95"], 0.1)
+        self.assertEqual(summary["system_cpu_psi"]["worker"]["throttled_pct"]["p99"], 5.0)
+        self.assertEqual(summary["actor_cpu_psi"]["series"], 1)
+        self.assertEqual(summary["actor_cpu_psi"]["some_stall_pct"]["p50"], 6.0)
+        self.assertEqual(summary["actor_cpu_psi"]["full_stall_pct"]["p95"], 1.2)
+        self.assertEqual(summary["actor_cpu_psi"]["throttled_periods_per_s"]["p95"], 3.0)
+        self.assertEqual(summary["actor_cpu_psi"]["throttled_pct"]["p99"], 30.0)
         self.assertEqual(summary["node_disk"]["nodes"], 1)
 
         snapshots = summary["snapshots"]
@@ -339,13 +427,22 @@ class ServerTelemetryTest(unittest.TestCase):
         self.assertEqual(row["metric"], "server_summary")
         m = row["measurements"]
         # Every source answered, so a key wired to a wrong name would read None.
-        self.assertEqual(len(m), 108)
+        self.assertEqual(len(m), 172)
         self.assertEqual([k for k, v in m.items() if v is None], [])
         # Every value a string, so one row's types match every other row's.
         self.assertTrue(all(isinstance(v, str) for v in m.values()))
         self.assertEqual(m["checkpoint_mb_s"], "2.0")
         self.assertEqual(m["pod_psi_cpu_stall_p99"], "0.5")
         self.assertEqual(m["psi_cpu_stall_p90"], "0.0")
+        self.assertEqual(m["system_cpu_psi_atelet_some_stall_p50"], "1.5")
+        self.assertEqual(m["system_cpu_psi_atelet_full_stall_p95"], "0.2")
+        self.assertEqual(m["system_cpu_psi_objectstore_plugin_some_stall_p90"], "0.8")
+        self.assertEqual(m["system_cpu_psi_worker_throttled_periods_per_s_p95"], "0.5")
+        self.assertEqual(m["system_cpu_psi_worker_throttled_pct_p99"], "5.0")
+        self.assertEqual(m["actor_cpu_psi_some_stall_p50"], "6.0")
+        self.assertEqual(m["actor_cpu_psi_full_stall_p95"], "1.2")
+        self.assertEqual(m["actor_cpu_psi_throttled_periods_per_s_p95"], "3.0")
+        self.assertEqual(m["actor_cpu_psi_throttled_pct_p99"], "30.0")
         self.assertEqual(m["node_disk_nvme0n1_write_p99_mb_s"], "300.0")
         self.assertEqual(m["cluster_packing_p95"], "0.8")
         self.assertEqual(m["snapshot_size_p95_mb"], "11.5")
@@ -670,6 +767,289 @@ class ServerTelemetryTest(unittest.TestCase):
         self.assertTrue(q.endswith(" or vector(0)"))
         # One backslash pair in PromQL, so the regex reads a literal dot.
         self.assertIn(r"\\.scope/", server_telemetry.OOM_POD[0])
+
+    def test_system_and_actor_cpu_psi_selectors(self):
+        def extract_regex(selector, label):
+            match = re.search(rf'{label}=~"([^"]+)"', selector)
+            self.assertIsNotNone(match, f"{label}=~ missing from {selector}")
+            # PromQL double-quoted string unescapes \\ to \.
+            return re.compile(match.group(1).replace(r"\\", "\\"))
+
+        sels = server_telemetry.SYSTEM_CPU_PSI_SELECTORS
+        self.assertEqual(tuple(sels), ("atelet", "objectstore_plugin", "worker"))
+
+        atelet_sel, atelet_by = sels["atelet"]
+        self.assertIn('namespace="ate-system"', atelet_sel)
+        self.assertIn('container="atelet"', atelet_sel)
+        self.assertEqual(atelet_by, "pod, instance")
+
+        osp_sel, osp_by = sels["objectstore_plugin"]
+        self.assertIn('namespace="ate-system"', osp_sel)
+        self.assertIn('container="objectstore-plugin"', osp_sel)
+        self.assertEqual(osp_by, "pod, instance")
+        osp_pod_re = extract_regex(osp_sel, "pod")
+        self.assertIsNotNone(osp_pod_re.fullmatch("atelet-abc12"))
+        self.assertIsNone(osp_pod_re.fullmatch("ate-api-server-abc12"))
+        self.assertIsNone(osp_pod_re.fullmatch("benchmark-worker-0"))
+
+        worker_sel, worker_by = sels["worker"]
+        self.assertIn('pod=""', worker_sel)
+        self.assertIn('container=""', worker_sel)
+        self.assertEqual(worker_by, "instance, id")
+        worker_id_re = extract_regex(worker_sel, "id")
+
+        uid = "550e8400-e29b-41d4-a716-446655440000"
+        systemd_scope = (
+            "/kubepods.slice/kubepods-burstable.slice/"
+            "kubepods-burstable-pod1234_5678.slice/cri-containerd-abcd1234.scope"
+        )
+        cgroupfs_burstable = "/kubepods/burstable/pod1234-5678/abcd1234"
+        cgroupfs_guaranteed = "/kubepods/pod1234-5678/abcd1234"
+
+        for path, want in (
+            (f"{systemd_scope}/worker", True),
+            (f"{cgroupfs_burstable}/worker", True),
+            (f"{cgroupfs_guaranteed}/worker", True),
+            (systemd_scope, False),
+            (cgroupfs_burstable, False),
+            (f"{systemd_scope}/worker/child", False),
+            (f"{systemd_scope}/{uid}-_sandbox", False),
+            (f"{systemd_scope}/{uid}", False),
+            ("/kubepods.slice/cri-containerd-abcd1234Xscope/worker", False),
+            ("/", False),
+        ):
+            with self.subTest(selector="worker", path=path):
+                self.assertEqual(bool(worker_id_re.fullmatch(path)), want)
+
+        actor_sel = server_telemetry.ACTOR_CPU_PSI_SELECTOR
+        self.assertIn('pod=""', actor_sel)
+        self.assertIn('container=""', actor_sel)
+        actor_id_re = extract_regex(actor_sel, "id")
+        for path, want in (
+            # gVisor sandbox leaves (systemd and cgroupfs).
+            (f"{systemd_scope}/{uid}-_sandbox", True),
+            (f"{cgroupfs_burstable}/{uid}-_sandbox", True),
+            (f"{cgroupfs_guaranteed}/{uid}-_sandbox", True),
+            # microVM sandbox leaves (systemd and cgroupfs).
+            (f"{systemd_scope}/{uid}", True),
+            (f"{cgroupfs_burstable}/{uid}", True),
+            (f"{cgroupfs_guaranteed}/{uid}", True),
+            # Excluded leaves: worker, empty gVisor subcontainers, checkpoint,
+            # parent container scopes, pod slices, nested children, non-UUIDs.
+            (f"{systemd_scope}/worker", False),
+            (f"{cgroupfs_burstable}/worker", False),
+            (f"{systemd_scope}/{uid}-app", False),
+            (f"{systemd_scope}/{uid}-sidecar", False),
+            (f"{cgroupfs_burstable}/{uid}-main", False),
+            (f"{systemd_scope}/{uid}-_ckpt", False),
+            (f"{cgroupfs_burstable}/{uid}-_ckpt", False),
+            (systemd_scope, False),
+            (cgroupfs_burstable, False),
+            ("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1234.slice", False),
+            ("/kubepods/burstable/pod1234-5678", False),
+            (f"{systemd_scope}/{uid}-_sandbox/sub", False),
+            (f"{systemd_scope}/not-a-uuid-_sandbox", False),
+            (f"/kubepods.slice/cri-containerd-abcd1234Xscope/{uid}", False),
+            ("/", False),
+        ):
+            with self.subTest(selector="actor", path=path):
+                self.assertEqual(bool(actor_id_re.fullmatch(path)), want)
+
+        # Every query filters to worker-hosting nodes and uses exact PromQL metrics.
+        node_filter = (
+            f"and on (instance) count by (instance) ({server_telemetry.WORKER_PODS})"
+        )
+        for name, (sel, by) in (*sels.items(), ("actor", (actor_sel, "instance, id"))):
+            q_some = server_telemetry._cpu_psi_query(sel, by, "some")
+            q_full = server_telemetry._cpu_psi_query(sel, by, "full")
+            q_rate = server_telemetry._cpu_throttled_rate_query(sel, by)
+            q_pct = server_telemetry._cpu_throttled_pct_query(sel, by)
+            with self.subTest(component=name):
+                self.assertIn(f"sum by ({by}) (rate(container_pressure_cpu_waiting_seconds_total{{{sel}}}[1m])) * 100", q_some)
+                self.assertIn(f"sum by ({by}) (rate(container_pressure_cpu_stalled_seconds_total{{{sel}}}[1m])) * 100", q_full)
+                self.assertIn(f"sum by ({by}) (rate(container_cpu_cfs_throttled_periods_total{{{sel}}}[1m]))", q_rate)
+                self.assertNotIn("* 100", q_rate)
+                self.assertIn(f"sum by ({by}) (rate(container_cpu_cfs_throttled_periods_total{{{sel}}}[1m]))", q_pct)
+                self.assertIn(f"(sum by ({by}) (rate(container_cpu_cfs_periods_total{{{sel}}}[1m])) > 0)) * 100", q_pct)
+                for q in (q_some, q_full, q_rate, q_pct):
+                    self.assertTrue(q.endswith(node_filter))
+
+        with self.assertRaises(KeyError):
+            server_telemetry._cpu_psi_query(actor_sel, "instance, id", "unknown")
+
+    @mock.patch("server_telemetry.query_prometheus_range")
+    def test_system_cpu_psi_and_throttling_percentiles(self, mock_range):
+        def s(metric, *pts):
+            return {"metric": metric, "values": [[t, str(v)] for t, v in pts]}
+
+        # Samples at 90 (ramp-up) and 130 (teardown) must be excluded from percentiles.
+        sys_data = {
+            "atelet": {
+                "some_stall_pct": [
+                    s({"pod": "atelet-a", "instance": "node-a"},
+                      (90, 99.0), (100, 1.0), (110, 3.0), (130, 88.0)),
+                    s({"pod": "atelet-b", "instance": "node-b"},
+                      (100, 2.0), (110, 4.0)),
+                ],
+                "full_stall_pct": [
+                    s({"pod": "atelet-a", "instance": "node-a"}, (100, 0.2), (110, 0.6)),
+                ],
+                "throttled_periods_per_s": [],
+                "throttled_pct": [],
+            },
+            "objectstore_plugin": {
+                "some_stall_pct": [
+                    s({"pod": "atelet-a", "instance": "node-a"}, (100, 0.5), (110, 1.5)),
+                ],
+                "full_stall_pct": [
+                    s({"pod": "atelet-a", "instance": "node-a"}, (100, 0.1), (110, 0.3)),
+                ],
+                "throttled_periods_per_s": [],
+                "throttled_pct": [],
+            },
+            "worker": {
+                "some_stall_pct": [
+                    s({"instance": "node-a", "id": "/kubepods.slice/cri-containerd-1.scope/worker"},
+                      (100, 2.0), (110, 6.0)),
+                ],
+                "full_stall_pct": [
+                    s({"instance": "node-a", "id": "/kubepods.slice/cri-containerd-1.scope/worker"},
+                      (100, 0.5), (110, 1.5)),
+                ],
+                "throttled_periods_per_s": [
+                    s({"instance": "node-a", "id": "/kubepods.slice/cri-containerd-1.scope/worker"},
+                      (100, 0.2), (110, 0.8)),
+                ],
+                "throttled_pct": [
+                    s({"instance": "node-a", "id": "/kubepods.slice/cri-containerd-1.scope/worker"},
+                      (100, 2.0), (110, 8.0)),
+                ],
+            },
+        }
+        mock_range.side_effect = ranges([], system_cpu_psi=sys_data)
+        out = server_telemetry._harvest_system_cpu_psi("http://p", 90, 130, 100, 120)
+
+        self.assertEqual(set(out), {"atelet", "objectstore_plugin", "worker"})
+        # atelet steady values for some: [1.0, 2.0, 3.0, 4.0]
+        self.assertEqual(out["atelet"]["some_stall_pct"]["min"], 1.0)
+        self.assertEqual(out["atelet"]["some_stall_pct"]["p50"], 3.0)
+        self.assertEqual(out["atelet"]["some_stall_pct"]["p95"], 4.0)
+        self.assertEqual(out["atelet"]["some_stall_pct"]["avg"], 2.5)
+        self.assertEqual(out["atelet"]["full_stall_pct"]["min"], 0.2)
+        self.assertEqual(out["atelet"]["full_stall_pct"]["max"], 0.6)
+        # No CFS quota on atelet -> throttling is None, not 0.
+        self.assertEqual(out["atelet"]["throttled_periods_per_s"], NO_PERCENTILES)
+        self.assertEqual(out["atelet"]["throttled_pct"], NO_PERCENTILES)
+        self.assertEqual(out["atelet"]["series"], 2)
+
+        self.assertEqual(out["objectstore_plugin"]["some_stall_pct"]["avg"], 1.0)
+        self.assertEqual(out["objectstore_plugin"]["full_stall_pct"]["avg"], 0.2)
+        self.assertEqual(out["objectstore_plugin"]["series"], 1)
+
+        self.assertEqual(out["worker"]["some_stall_pct"]["avg"], 4.0)
+        self.assertEqual(out["worker"]["full_stall_pct"]["avg"], 1.0)
+        self.assertEqual(out["worker"]["throttled_periods_per_s"]["avg"], 0.5)
+        self.assertEqual(out["worker"]["throttled_pct"]["avg"], 5.0)
+        self.assertEqual(out["worker"]["series"], 1)
+
+    @mock.patch("server_telemetry.query_prometheus_range")
+    def test_actor_cpu_psi_and_throttling_percentiles(self, mock_range):
+        gvisor_id = (
+            "/kubepods.slice/cri-containerd-1.scope/"
+            "550e8400-e29b-41d4-a716-446655440000-_sandbox"
+        )
+        microvm_id = (
+            "/kubepods/burstable/pod1234/abcd1234/"
+            "660e8400-e29b-41d4-a716-446655440000"
+        )
+        m1 = {"instance": "node-a", "id": gvisor_id}
+        m2 = {"instance": "node-b", "id": microvm_id}
+        actor_data = {
+            "some_stall_pct": [
+                {"metric": m1, "values": [[90, "95"], [100, "2.0"], [110, "4.0"], [120, "NaN"]]},
+                {"metric": m2, "values": [[100, "6.0"], [110, "8.0"], [130, "99"]]},
+            ],
+            "full_stall_pct": [
+                {"metric": m1, "values": [[100, "0.5"], [110, "1.5"]]},
+                {"metric": m2, "values": [[100, "2.5"], [110, "3.5"]]},
+            ],
+            "throttled_periods_per_s": [
+                {"metric": m1, "values": [[100, "1.0"], [110, "3.0"], [120, "Inf"]]},
+                {"metric": m2, "values": [[100, "5.0"], [110, "7.0"]]},
+            ],
+            "throttled_pct": [
+                {"metric": m1, "values": [[100, "10.0"], [110, "30.0"]]},
+                {"metric": m2, "values": [[100, "50.0"], [110, "70.0"]]},
+            ],
+        }
+        mock_range.side_effect = ranges([], actor_cpu_psi=actor_data)
+        out = server_telemetry._harvest_actor_cpu_psi("http://p", 90, 130, 100, 120)
+
+        self.assertEqual(out["some_stall_pct"]["min"], 2.0)
+        self.assertEqual(out["some_stall_pct"]["p50"], 6.0)
+        self.assertEqual(out["some_stall_pct"]["p95"], 8.0)
+        self.assertEqual(out["some_stall_pct"]["avg"], 5.0)
+        self.assertEqual(out["full_stall_pct"]["avg"], 2.0)
+        self.assertEqual(out["throttled_periods_per_s"]["p50"], 5.0)
+        self.assertEqual(out["throttled_periods_per_s"]["p95"], 7.0)
+        self.assertEqual(out["throttled_periods_per_s"]["avg"], 4.0)
+        self.assertEqual(out["throttled_pct"]["p50"], 50.0)
+        self.assertEqual(out["throttled_pct"]["p95"], 70.0)
+        self.assertEqual(out["throttled_pct"]["avg"], 40.0)
+        self.assertEqual(out["series"], 2)
+
+    @mock.patch("server_telemetry.query_prometheus_range")
+    @mock.patch("server_telemetry.query_prometheus_instant")
+    def test_system_and_actor_cpu_psi_missing_series_is_null(self, mock_instant, mock_range):
+        mock_range.side_effect = ranges([])
+        mock_instant.return_value = []
+
+        sys_out = server_telemetry._harvest_system_cpu_psi("http://p", 100, 120, 100, 110)
+        for comp in ("atelet", "objectstore_plugin", "worker"):
+            self.assertEqual(sys_out[comp], {
+                "some_stall_pct": NO_PERCENTILES,
+                "full_stall_pct": NO_PERCENTILES,
+                "throttled_periods_per_s": NO_PERCENTILES,
+                "throttled_pct": NO_PERCENTILES,
+                "series": 0,
+            })
+
+        actor_out = server_telemetry._harvest_actor_cpu_psi("http://p", 100, 120, 100, 110)
+        self.assertEqual(actor_out, {
+            "some_stall_pct": NO_PERCENTILES,
+            "full_stall_pct": NO_PERCENTILES,
+            "throttled_periods_per_s": NO_PERCENTILES,
+            "throttled_pct": NO_PERCENTILES,
+            "series": 0,
+        })
+
+        # Series seen only outside steady state still yields None percentiles, not 0.
+        outside = [{"metric": {"instance": "node-a",
+                               "id": "/kubepods.slice/cri-containerd-1.scope/worker"},
+                    "values": [[120, "5.0"]]}]
+        mock_range.side_effect = ranges([], system_cpu_psi={"worker": outside})
+        sys_out = server_telemetry._harvest_system_cpu_psi("http://p", 100, 120, 100, 110)
+        self.assertEqual(sys_out["worker"]["some_stall_pct"], NO_PERCENTILES)
+        self.assertEqual(sys_out["worker"]["series"], 1)
+
+        # End-to-end persistence writes null (not 0) without failing harvest.
+        mock_range.side_effect = ranges([])
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "server_summary.json"
+            out_jsonl = Path(td) / "stats.jsonl"
+            with contextlib.redirect_stdout(io.StringIO()):
+                server_telemetry.extract_and_record_server_telemetry(
+                    "http://p", 100, 105, Path(td) / "missing.csv", out_json,
+                    out_jsonl, "2026-01-01", "unit", "unit-run", lag_s=0)
+            summary = json.loads(out_json.read_text())
+            row = json.loads(out_jsonl.read_text().splitlines()[0])
+        self.assertEqual(summary["actor_cpu_psi"]["some_stall_pct"], NO_PERCENTILES)
+        self.assertEqual(summary["actor_cpu_psi"]["series"], 0)
+        self.assertIsNone(row["measurements"]["actor_cpu_psi_some_stall_p50"])
+        self.assertIsNone(row["measurements"]["actor_cpu_psi_throttled_periods_per_s_p95"])
+        self.assertIsNone(row["measurements"]["system_cpu_psi_atelet_some_stall_p50"])
+        self.assertIsNone(row["measurements"]["system_cpu_psi_objectstore_plugin_full_stall_p95"])
+        self.assertIsNone(row["measurements"]["system_cpu_psi_worker_throttled_pct_p99"])
 
     @mock.patch("server_telemetry.query_prometheus_instant")
     def test_oom_metric_missing_is_null(self, mock_instant):
