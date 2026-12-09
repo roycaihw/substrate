@@ -90,7 +90,12 @@ the grants with each prefix as a URI ending in `/`.
 ## Upload memory
 
 The node plugin shares one upload memory budget across all snapshot requests.
-`--upload-memory-budget` accepts a Kubernetes quantity and defaults to `512Mi`.
+`--upload-memory-budget` accepts a Kubernetes quantity. When omitted, the node
+plugin sizes the budget from available memory, clamped to `[512Mi, 16Gi]`. On
+Linux, it uses half of the container's effective cgroup memory limit when a
+finite limit is set (and smaller than host RAM, if known), or 1/16 of host RAM
+(`/proc/meminfo` `MemTotal`) otherwise. On non-Linux builds, or when neither
+limit can be read, it falls back to `512Mi`.
 Uploads wait before allocating compressor or backend buffers. Waiting requests
 cancel with their RPC, and failed uploads release their reservations after their
 compression and upload workers stop.

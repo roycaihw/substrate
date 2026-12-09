@@ -52,7 +52,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-const usage = `usage: objectstore-plugin <node|control|healthcheck> [flags]`
+const (
+	usage                  = `usage: objectstore-plugin <node|control|healthcheck> [flags]`
+	uploadMemoryBudgetFlag = "upload-memory-budget"
+)
 
 // serviceDNSTrustBundle is the CA bundle of the install's service DNS
 // certificates, which the exchange, ate-api-server and ate-idp-server serve.
@@ -67,7 +70,7 @@ func main() {
 	flags := pflag.NewFlagSet(mode, pflag.ExitOnError)
 	socket := flags.String("socket", "", "Unix socket to serve on, or to check in healthcheck mode")
 	root := flags.String("root", nodepath.BasePath, "node mode: the only directory tree local snapshot and asset files may be read from or written to")
-	uploadMemory := flags.String("upload-memory-budget", resource.NewQuantity(objectstorage.DefaultUploadMemory, resource.BinarySI).String(), "node mode: shared memory reservations for snapshot compression and upload buffers, as a Kubernetes quantity; uploads wait for capacity")
+	uploadMemory := flags.String(uploadMemoryBudgetFlag, "", "node mode: shared memory reservations for snapshot compression and upload buffers, as a Kubernetes quantity; uploads wait for capacity. Defaults to half the container memory limit or 1/16 of host RAM, clamped to [512Mi, 16Gi].")
 	assetStagingDir := flags.String("asset-staging-dir", "/var/lib/objectstore-plugin/asset-staging", "node mode: directory sandbox assets are downloaded into and verified before they are copied below --root; must not be below --root or readable by the caller")
 	assetStagingCapacity := flags.String("asset-staging-capacity", "8Gi", "node mode: the most sandbox asset downloads in --asset-staging-dir may hold at once, as a Kubernetes quantity; downloads wait for space, and an asset larger than this is refused")
 	timeout := flags.Duration("timeout", 5*time.Second, "healthcheck mode: how long to wait for the plugin to report that it is serving")
@@ -125,7 +128,7 @@ func main() {
 		if err != nil {
 			serverboot.Fatal(ctx, "Failed to set up the object storage backend", err)
 		}
-		uploadCapacity, err := parseCapacity(*uploadMemory)
+		uploadCapacity, err := resolveUploadMemoryBudget(flags, *uploadMemory, objectstorage.ResolveDefaultUploadMemory)
 		if err != nil {
 			serverboot.Fatal(ctx, "Invalid --upload-memory-budget", err)
 		}
@@ -144,6 +147,11 @@ func main() {
 		if err != nil {
 			serverboot.Fatal(ctx, "Invalid node upload configuration", err)
 		}
+		slog.InfoContext(ctx, "Configured upload memory budget",
+			slog.Int64("bytes", uploadCapacity),
+			slog.String("quantity", resource.NewQuantity(uploadCapacity, resource.BinarySI).String()),
+			slog.Bool("explicit", flags.Changed(uploadMemoryBudgetFlag)),
+		)
 		objectstorev1.RegisterNodeProviderServer(srv, plugin)
 		capacity, err := parseCapacity(*assetStagingCapacity)
 		if err != nil {
@@ -245,6 +253,15 @@ func healthcheck(ctx context.Context, socket string, timeout time.Duration) erro
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return pluginsocket.WaitReady(ctx, conn)
+}
+
+// resolveUploadMemoryBudget parses an explicit --upload-memory-budget value or
+// resolves the adaptive default when the flag is omitted.
+func resolveUploadMemoryBudget(flags *pflag.FlagSet, raw string, resolveDefault func() int64) (int64, error) {
+	if flags.Changed(uploadMemoryBudgetFlag) {
+		return parseCapacity(raw)
+	}
+	return resolveDefault(), nil
 }
 
 // parseCapacity parses a positive byte count written as a Kubernetes quantity,
